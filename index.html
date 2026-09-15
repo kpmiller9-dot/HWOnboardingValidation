@@ -309,7 +309,7 @@ async function runValidation() {
     const {data:res,error:fErr}=await sb.functions.invoke('validate_batch',{body:{batch_id:batch.id}})
     if(fErr) throw new Error('Edge Function error: '+fErr.message)
     if(!res?.success) throw new Error(res?.error||'Validation returned an error')
-    setUS(`<div class="card c-ok"><div class="card-title" style="margin-bottom:12px">✓ Validation complete</div><div class="stat-row"><div class="stat-sm"><div class="sl">Units</div><div class="sv">${res.units}</div></div><div class="stat-sm"><div class="sl">Errors</div><div class="sv" style="color:#EF4444">${res.errors}</div></div><div class="stat-sm"><div class="sl">Warnings</div><div class="sv" style="color:#F59E0B">${res.warnings}</div></div></div><button class="btn-ok" onclick="switchTab('queue');loadQueue()">View queue →</button><button class="btn-ghost" onclick="resetUpload()">Upload another</button></div>`)
+    setUS(`<div class="card c-ok"><div class="card-title" style="margin-bottom:12px">✓ Validation complete</div><div class="stat-row"><div class="stat-sm"><div class="sl">Units</div><div class="sv">${res.units}</div></div><div class="stat-sm"><div class="sl">Error findings</div><div class="sv" style="color:#EF4444">${res.errors}</div></div><div class="stat-sm"><div class="sl">Warning findings</div><div class="sv" style="color:#F59E0B">${res.warnings}</div></div></div><button class="btn-ok" onclick="switchTab('queue');loadQueue()">View queue →</button><button class="btn-ghost" onclick="resetUpload()">Upload another</button></div>`)
     queueLoaded=false; awaitingLoaded=false
   } catch(err) {
     setUS(`<div class="card c-err"><div class="card-title" style="color:#EF4444;margin-bottom:6px">Validation failed</div><div class="card-sub" style="font-family:monospace;margin-bottom:12px">${err.message}</div><button class="btn-ghost" onclick="resetUpload()">Try again</button></div>`)
@@ -394,31 +394,58 @@ function setFilter(key,val) {
   renderQueue()
 }
 
+// ── Shared helpers ────────────────────────────────────────────────
+
+// Badge class + text for a unit, from its OPEN findings.
+// Used by both the full render and the in-place update on resolve.
+function badgeFor(unit) {
+  const openF = getFindingsForUnit(unit).filter(f => f.status === 'open')
+  const errCt  = openF.filter(f => f.severity === 'error').length
+  const warnCt = openF.filter(f => f.severity === 'warning').length
+  if (errCt > 0 && warnCt > 0) return { cls:'badge-error',   txt:`${errCt} error${errCt>1?'s':''}, ${warnCt} warning${warnCt>1?'s':''}` }
+  if (errCt > 0)               return { cls:'badge-error',   txt:`${errCt} error${errCt>1?'s':''}` }
+  if (warnCt > 0)              return { cls:'badge-warning', txt:`${warnCt} warning${warnCt>1?'s':''}` }
+  return { cls:'badge-good', txt:'Good' }
+}
+
+// Units actually in the working queue — excludes anything parked in Awaiting Power.
+// Deliberately ignores the status/model filter: the stats describe the whole queue,
+// so clicking "Error" shouldn't zero out the Warnings and Good counts.
+function unitsInQueue() {
+  const awaitingIPs = getAwaitingIPs()
+  return UNITS.filter(u => {
+    if (u.ip_address && awaitingIPs.has(u.ip_address)) return false
+    if (!u.ip_address && u.serial && awaitingIPs.has(u.serial)) return false
+    return true
+  })
+}
+
+function updateStats() {
+  const q = unitsInQueue()
+  document.getElementById('s-total').textContent = q.length
+  document.getElementById('s-err').textContent   = q.filter(u => getUnitStatus(u) === 'error').length
+  document.getElementById('s-warn').textContent  = q.filter(u => getUnitStatus(u) === 'warning').length
+  document.getElementById('s-good').textContent  = q.filter(u => getUnitStatus(u) === 'good').length
+}
+
 function renderQueue() {
   // Sort: errors first, warnings second, good last. Secondary: customer_site alpha.
   const ORDER = { error: 0, warning: 1, good: 2 }
-  const sorted = [...UNITS].sort((a, b) => {
-    const sa = ORDER[getUnitStatus(a)] ?? 3
-    const sb = ORDER[getUnitStatus(b)] ?? 3
-    if (sa !== sb) return sa - sb
+  const inQueue = unitsInQueue()
+  const sorted = [...inQueue].sort((a, b) => {
+    const ra = ORDER[getUnitStatus(a)] ?? 3
+    const rb = ORDER[getUnitStatus(b)] ?? 3
+    if (ra !== rb) return ra - rb
     return (a.customer_site || '').localeCompare(b.customer_site || '')
   })
-  const awaitingIPs = getAwaitingIPs()
-  const visible=sorted.filter(u=>{
-    // Hide units that are pending awaiting power
-    if(u.ip_address && awaitingIPs.has(u.ip_address)) return false
-    if(!u.ip_address && u.serial && awaitingIPs.has(u.serial)) return false
-    const st=getUnitStatus(u)
-    if(qFilter.status!=='all' && st!==qFilter.status) return false
-    if(qFilter.model!=='all' && u.model!==qFilter.model) return false
+  const visible = sorted.filter(u => {
+    const st = getUnitStatus(u)
+    if (qFilter.status !== 'all' && st !== qFilter.status) return false
+    if (qFilter.model  !== 'all' && u.model !== qFilter.model) return false
     return true
   })
 
-  // Stats
-  document.getElementById('s-total').textContent=UNITS.length
-  document.getElementById('s-err').textContent=UNITS.filter(u=>getUnitStatus(u)==='error').length
-  document.getElementById('s-warn').textContent=UNITS.filter(u=>getUnitStatus(u)==='warning').length
-  document.getElementById('s-good').textContent=UNITS.filter(u=>getUnitStatus(u)==='good').length
+  updateStats()
 
   const list=document.getElementById('unit-list')
   const lbl=document.getElementById('count-lbl')
@@ -435,18 +462,11 @@ function renderQueue() {
 function renderUnit(unit) {
   const status=getUnitStatus(unit)
   const findings=getFindingsForUnit(unit)
-  const openF=findings.filter(f=>f.status==='open')
   const isExp=expanded.has(unit.id)
   const bcCls=status==='error'?'bc-error':status==='warning'?'bc-warning':'bc-good'
 
-  // Badge
-  const errCt=openF.filter(f=>f.severity==='error').length
-  const warnCt=openF.filter(f=>f.severity==='warning').length
-  let badge='', badgeCls='badge-good', badgeTxt='Good'
-  if(errCt>0 && warnCt>0){ badgeTxt=`${errCt} error${errCt>1?'s':''}, ${warnCt} warning${warnCt>1?'s':''}`; badgeCls='badge-error' }
-  else if(errCt>0){ badgeTxt=`${errCt} error${errCt>1?'s':''}`; badgeCls='badge-error' }
-  else if(warnCt>0){ badgeTxt=`${warnCt} warning${warnCt>1?'s':''}`; badgeCls='badge-warning' }
-  badge=`<span class="badge ${badgeCls}">${badgeTxt}</span>`
+  const b = badgeFor(unit)
+  const badge = `<span class="badge ${b.cls}">${b.txt}</span>`
 
   const chevron=findings.length>0?`<span class="chevron${isExp?' open':''}">›</span>`:''
 
@@ -507,50 +527,40 @@ async function copyIP(ip, btn) {
   }
 }
 
+// Updates the finding row, the unit's badge, and the stats IN PLACE.
+// Never calls renderQueue(), so the list doesn't re-sort out from under you
+// while you're working through a unit's findings.
 async function setFindingStatus(id, newStatus) {
   const update = { status: newStatus, resolved_at: newStatus === 'resolved' ? new Date().toISOString() : null }
   const { error } = await sb.from('hw_findings').update(update).eq('id', id)
   if (error) { alert('Failed to update: ' + error.message); return }
-  
-  // Update local state
+
   const f = FINDINGS.find(x => x.id === id)
   if (f) { f.status = newStatus; f.resolved_at = update.resolved_at }
 
-  // Find which unit this finding belongs to
-  const unit = UNITS.find(u =>
+  const unit = f && UNITS.find(u =>
     (u.ip_address && f.ip_address && u.ip_address === f.ip_address) ||
-    (u.serial && f.serial && u.serial === f.serial)
+    (u.serial     && f.serial     && u.serial     === f.serial)
   )
-  if (!unit) { renderQueue(); return }
+  if (!unit) { renderQueue(); return }   // fallback, shouldn't happen
 
-  // Re-render just the finding item in place
+  // Swap the finding row in place
   const fiEl = document.getElementById('fi-' + id)
   if (fiEl) fiEl.outerHTML = renderFinding(f, unit)
 
-  // Re-render just the unit header (badge count changes)
+  // Update the unit's badge + color strip without moving the card
   const ucEl = document.getElementById('uc-' + unit.id)
   if (ucEl) {
     const status = getUnitStatus(unit)
-    const bcCls = status === 'error' ? 'bc-error' : status === 'warning' ? 'bc-warning' : 'bc-good'
     const colorEl = ucEl.querySelector('.unit-color')
-    if (colorEl) colorEl.className = 'unit-color ' + bcCls
-
-    const findings = getFindingsForUnit(unit)
-    const openF = findings.filter(f => f.status === 'open')
-    const errCt = openF.filter(f => f.severity === 'error').length
-    const warnCt = openF.filter(f => f.severity === 'warning').length
-    let badgeCls = 'badge-good', badgeTxt = 'Good'
-    if (errCt > 0 && warnCt > 0) { badgeTxt = `${errCt} error${errCt > 1 ? 's' : ''}, ${warnCt} warning${warnCt > 1 ? 's' : ''}`; badgeCls = 'badge-error' }
-    else if (errCt > 0) { badgeTxt = `${errCt} error${errCt > 1 ? 's' : ''}`; badgeCls = 'badge-error' }
-    else if (warnCt > 0) { badgeTxt = `${warnCt} warning${warnCt > 1 ? 's' : ''}`; badgeCls = 'badge-warning' }
+    if (colorEl) colorEl.className = 'unit-color ' +
+      (status === 'error' ? 'bc-error' : status === 'warning' ? 'bc-warning' : 'bc-good')
+    const b = badgeFor(unit)
     const badgeEl = ucEl.querySelector('.badge')
-    if (badgeEl) { badgeEl.className = 'badge ' + badgeCls; badgeEl.textContent = badgeTxt }
+    if (badgeEl) { badgeEl.className = 'badge ' + b.cls; badgeEl.textContent = b.txt }
   }
 
-  // Update stats counters
-  document.getElementById('s-err').textContent = UNITS.filter(u => getUnitStatus(u) === 'error').length
-  document.getElementById('s-warn').textContent = UNITS.filter(u => getUnitStatus(u) === 'warning').length
-  document.getElementById('s-good').textContent = UNITS.filter(u => getUnitStatus(u) === 'good').length
+  updateStats()
 }
 
 // ── Awaiting Power ────────────────────────────────────────────────
