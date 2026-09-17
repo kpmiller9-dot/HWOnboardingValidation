@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>PW Hardware Validation</title>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.47.0/tabler-icons.min.css">
   <style>
     *{box-sizing:border-box;margin:0;padding:0}
@@ -234,6 +235,12 @@
       <select id="f-model" onchange="setFilter('model',this.value)">
         <option value="all">All models</option>
       </select>
+      <select id="f-rule" onchange="setFilter('rule',this.value)">
+        <option value="all">All issues</option>
+      </select>
+      <button class="btn-sm" id="export-btn" style="margin-left:auto" onclick="exportFindings()">
+        <i class="ti ti-file-spreadsheet" style="font-size:13px;vertical-align:-2px;margin-right:4px" aria-hidden="true"></i>Export to Excel
+      </button>
     </div>
 
     <div id="unit-list" class="unit-list">
@@ -331,7 +338,20 @@ function resetUpload() {
 }
 
 // ── Queue ─────────────────────────────────────────────────────────
-let UNITS=[], FINDINGS=[], AWAITING_UNITS=[], qFilter={status:'all',model:'all'}, expanded=new Set()
+let UNITS=[], FINDINGS=[], AWAITING_UNITS=[], qFilter={status:'all',model:'all',rule:'all'}, expanded=new Set()
+
+// Shown in the issue-filter dropdown. Falls back to the bare rule id if a new
+// rule appears before it gets a label here.
+const RULE_LABELS = {
+  OB001: 'Not found in database',
+  OB003: 'Model mismatch',
+  OB004: 'Power type mismatch',
+  OB005: 'Not enabled',
+  MS001: 'Siren issue',
+  MS002: 'Weather station issue',
+  MS003: 'Height / shear missing',
+  TZ001: 'Timezone mismatch',
+}
 
 function getAwaitingIPs() {
   return new Set(AWAITING_UNITS.filter(u=>u.status==='pending').map(u=>u.ip_address||u.serial).filter(Boolean))
@@ -370,6 +390,21 @@ async function loadQueue() {
   sel.innerHTML='<option value="all">All models</option>'
   models.forEach(m=>{const o=document.createElement('option');o.value=m;o.textContent=m;sel.appendChild(o)})
 
+  // Populate issue filter — only rules that actually fired in this run, with
+  // the open count so it's clear how much is behind each one.
+  const openCounts={}
+  FINDINGS.filter(f=>f.status==='open').forEach(f=>{ openCounts[f.rule_id]=(openCounts[f.rule_id]||0)+1 })
+  const rsel=document.getElementById('f-rule')
+  rsel.innerHTML='<option value="all">All issues</option>'
+  Object.keys(openCounts).sort().forEach(rid=>{
+    const o=document.createElement('option')
+    o.value=rid
+    o.textContent=`${rid} — ${RULE_LABELS[rid]||rid} (${openCounts[rid]})`
+    rsel.appendChild(o)
+  })
+  if(!openCounts[qFilter.rule]) qFilter.rule='all'
+  rsel.value=qFilter.rule
+
   renderQueue()
 }
 
@@ -390,6 +425,9 @@ function getUnitStatus(unit) {
 
 function setFilter(key,val) {
   qFilter[key]=val
+  // "Good" means no open findings, so it can never intersect an issue filter —
+  // silently drop back to All rather than showing an empty list.
+  if(key==='rule' && val!=='all' && qFilter.status==='good') setFilter('status','all')
   if(key==='status') ['all','error','warning','good'].forEach(k=>document.getElementById('f-'+k).classList.toggle('on',k===val))
   renderQueue()
 }
@@ -442,6 +480,8 @@ function renderQueue() {
     const st = getUnitStatus(u)
     if (qFilter.status !== 'all' && st !== qFilter.status) return false
     if (qFilter.model  !== 'all' && u.model !== qFilter.model) return false
+    if (qFilter.rule   !== 'all' &&
+        !getFindingsForUnit(u).some(f => f.status === 'open' && f.rule_id === qFilter.rule)) return false
     return true
   })
 
@@ -462,7 +502,9 @@ function renderQueue() {
 function renderUnit(unit) {
   const status=getUnitStatus(unit)
   const findings=getFindingsForUnit(unit)
-  const isExp=expanded.has(unit.id)
+  // With an issue filter active, expand automatically — you filtered to look at
+  // those findings, so make them visible without another click each.
+  const isExp=expanded.has(unit.id) || qFilter.rule!=='all'
   const bcCls=status==='error'?'bc-error':status==='warning'?'bc-warning':'bc-good'
 
   const b = badgeFor(unit)
@@ -561,6 +603,118 @@ async function setFindingStatus(id, newStatus) {
   }
 
   updateStats()
+}
+
+// ── Excel export ──────────────────────────────────────────────────
+// Builds a two-sheet workbook from data already in memory — no extra
+// round trip. Sheet 1 is every finding, Sheet 2 is every unit with its
+// rolled-up status. Both cover the whole queue, not the current filter.
+function exportFindings() {
+  const btn = document.getElementById('export-btn')
+  if (!UNITS.length) { alert('Nothing to export — load a validation run first.'); return }
+
+  const original = btn.innerHTML
+  btn.disabled = true
+  btn.textContent = 'Building…'
+
+  try {
+    // Unit lookup so findings can carry model/power, which live on the unit row
+    const unitByKey = new Map()
+    for (const u of UNITS) {
+      if (u.ip_address) unitByKey.set('ip:' + u.ip_address, u)
+      if (u.serial)     unitByKey.set('sn:' + u.serial, u)
+    }
+    const unitFor = f =>
+      (f.ip_address && unitByKey.get('ip:' + f.ip_address)) ||
+      (f.serial     && unitByKey.get('sn:' + f.serial))     || {}
+
+    const awaitingKeys = getAwaitingIPs()
+    const isParked = u =>
+      (u.ip_address && awaitingKeys.has(u.ip_address)) ||
+      (!u.ip_address && u.serial && awaitingKeys.has(u.serial))
+
+    const SEV_ORDER = { error: 0, warning: 1, info: 2 }
+
+    // ── Sheet 1: Findings ──
+    const findingRows = [...FINDINGS]
+      .sort((a, b) =>
+        (SEV_ORDER[a.severity] ?? 3) - (SEV_ORDER[b.severity] ?? 3) ||
+        (a.rule_id || '').localeCompare(b.rule_id || '') ||
+        (a.customer_site || '').localeCompare(b.customer_site || ''))
+      .map(f => {
+        const u = unitFor(f)
+        return {
+          'Severity':      f.severity === 'error' ? 'Error' : 'Warning',
+          'Rule':          f.rule_id || '',
+          'Issue':         f.message || '',
+          'Status':        f.status === 'resolved' ? 'Resolved' : 'Open',
+          'Model':         u.model || '',
+          'IP Address':    f.ip_address || u.ip_address || '',
+          'Serial':        f.serial || u.serial || '',
+          'Customer':      f.customer || u.customer || '',
+          'Customer Site': f.customer_site || u.customer_site || '',
+          'Power':         u.power || '',
+          'Unit Name':     f.unit_name || '',
+          'Field':         f.column_name || '',
+          'Expected':      f.expected || '',
+          'Actual':        f.actual || '',
+          'Resolved At':   f.resolved_at ? new Date(f.resolved_at).toLocaleString() : '',
+        }
+      })
+
+    // ── Sheet 2: Units ──
+    const ORDER = { error: 0, warning: 1, good: 2 }
+    const unitRows = [...UNITS]
+      .sort((a, b) =>
+        (ORDER[getUnitStatus(a)] ?? 3) - (ORDER[getUnitStatus(b)] ?? 3) ||
+        (a.customer_site || '').localeCompare(b.customer_site || ''))
+      .map(u => {
+        const open = getFindingsForUnit(u).filter(f => f.status === 'open')
+        const st = getUnitStatus(u)
+        return {
+          'Status':        st === 'error' ? 'Error' : st === 'warning' ? 'Warning' : 'Good',
+          'Open Errors':   open.filter(f => f.severity === 'error').length,
+          'Open Warnings': open.filter(f => f.severity === 'warning').length,
+          'Rules':         [...new Set(open.map(f => f.rule_id))].sort().join(', '),
+          'Model':         u.model || '',
+          'IP Address':    u.ip_address || '',
+          'Serial':        u.serial || '',
+          'Customer':      u.customer || '',
+          'Customer Site': u.customer_site || '',
+          'Power':         u.power || '',
+          'Unit Name':     u.unit_name || '',
+          'Awaiting Power': isParked(u) ? 'Yes' : '',
+        }
+      })
+
+    const fit = rows => {
+      if (!rows.length) return []
+      return Object.keys(rows[0]).map(k => ({
+        wch: Math.min(46, Math.max(k.length + 2,
+          ...rows.map(r => String(r[k] ?? '').length + 2)))
+      }))
+    }
+
+    const wb = XLSX.utils.book_new()
+    const wsF = XLSX.utils.json_to_sheet(findingRows)
+    const wsU = XLSX.utils.json_to_sheet(unitRows)
+    wsF['!cols'] = fit(findingRows)
+    wsU['!cols'] = fit(unitRows)
+    if (findingRows.length) wsF['!autofilter'] = { ref: wsF['!ref'] }
+    if (unitRows.length)    wsU['!autofilter'] = { ref: wsU['!ref'] }
+    wsF['!freeze'] = { xSplit: 0, ySplit: 1 }
+    XLSX.utils.book_append_sheet(wb, wsF, 'Findings')
+    XLSX.utils.book_append_sheet(wb, wsU, 'Units')
+
+    const d = new Date()
+    const stamp = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+    XLSX.writeFile(wb, `PW_Hardware_Validation_${stamp}.xlsx`)
+  } catch (err) {
+    alert('Export failed: ' + err.message)
+  } finally {
+    btn.disabled = false
+    btn.innerHTML = original
+  }
 }
 
 // ── Awaiting Power ────────────────────────────────────────────────
