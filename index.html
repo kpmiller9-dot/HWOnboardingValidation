@@ -371,10 +371,10 @@ async function loadQueue() {
   const d=new Date(runDate+'T12:00:00')
   document.getElementById('queue-date').textContent='Week of '+d.toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric'})
 
-  const [{data:units},{data:findings},{data:awaitingUnits}]=await Promise.all([
-    sb.from('onboarding_units').select('*').eq('batch_id',batchId).order('customer_site'),
-    sb.from('hw_findings').select('*').order('severity'),
-    sb.from('awaiting_power_units').select('*').in('status',['pending','enabled'])
+ const [{data:units},{data:findings},{data:awaitingUnits}]=await Promise.all([
+    sb.from('onboarding_units').select('*').eq('batch_id',batchId).order('customer_site').limit(10000),
+    sb.from('hw_findings').select('*').order('severity').limit(50000),
+    sb.from('awaiting_power_units').select('*').in('status',['pending','enabled']).limit(1000)
   ])
   UNITS=units||[]; FINDINGS=findings||[]; AWAITING_UNITS=awaitingUnits||[]
 
